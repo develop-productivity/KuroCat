@@ -82,6 +82,11 @@ struct CatSettings {
     // Content id of the imported .kurokb / keyboard.json skin in use; empty = the built-in keyboardTheme.
     std::string customKeyboard;
     std::string customSkinsDir;
+    // Key sounds (docs/design/keyboard-sound.md §6). keySoundPack: "builtin:synth-click" or a folder name in soundsDir().
+    bool keySoundEnabled = false;
+    std::string keySoundPack = "builtin:synth-click";
+    int keySoundVolume = 60;   // 0..100
+    bool keySoundMuteFullscreen = true;
     int posX = -99999;
     int posY = -99999;
 
@@ -151,6 +156,13 @@ struct CatSettings {
                     while (!v.empty() && (v.back() == '\r' || v.back() == ' ' || v.back() == '\t')) v.pop_back();
                     customSkinsDir = v;
                 }
+                else if (k == "keySoundEnabled") keySoundEnabled = (std::stoi(v) != 0);
+                else if (k == "keySoundPack") {
+                    while (!v.empty() && (v.back() == '\r' || v.back() == ' ' || v.back() == '\t')) v.pop_back();
+                    if (!v.empty() && v.find('/') == std::string::npos && v != "." && v != "..") keySoundPack = v;
+                }
+                else if (k == "keySoundVolume") keySoundVolume = std::clamp(std::stoi(v), 0, 100);
+                else if (k == "keySoundMuteFullscreen") keySoundMuteFullscreen = (std::stoi(v) != 0);
                 else if (k == "posX") posX = std::stoi(v);
                 else if (k == "posY") posY = std::stoi(v);
             } catch (...) {}
@@ -203,7 +215,11 @@ struct CatSettings {
           << "overrideSkinIris=" << (overrideSkinIris ? 1 : 0) << "\n"
           << "customSkin=" << customSkin << "\n"
           << "customKeyboard=" << customKeyboard << "\n"
-          << "customSkinsDir=" << customSkinsDir << "\n";
+          << "customSkinsDir=" << customSkinsDir << "\n"
+          << "keySoundEnabled=" << (keySoundEnabled ? 1 : 0) << "\n"
+          << "keySoundPack=" << keySoundPack << "\n"
+          << "keySoundVolume=" << keySoundVolume << "\n"
+          << "keySoundMuteFullscreen=" << (keySoundMuteFullscreen ? 1 : 0) << "\n";
         if (posX != -99999 && posY != -99999) {
             f << "posX=" << posX << "\nposY=" << posY << "\n";
         }

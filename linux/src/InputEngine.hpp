@@ -62,6 +62,10 @@ public:
     std::function<void(PhysicalKey, uint16_t)> onKeyDown;
     std::function<void(PhysicalKey)> onKeyUp;
     std::function<void(int, bool)> onMouseClick;
+    /// Key sound: called on the input thread the moment a real key goes down (not delayed to the next frame),
+    /// once per press even when evdev and XInput2 both report it. Never called for synthetic releases.
+    /// Must be thread-safe (both input threads may call it).
+    std::function<void(PhysicalKey)> onKeySound;
 
     ~InputEngine() { stop(); }
 
@@ -138,6 +142,10 @@ public:
             if (e.isResetKeys) {
                 if (!activeKeys.empty() && (now - lastKeyActivityTime > 0.30)) {
                     auto prev = activeKeys;
+                    {
+                        std::lock_guard<std::mutex> lk(mu_);
+                        soundDownKeys_.clear();
+                    }
                     evdevKeys_.clear();
                     xi2Keys_.clear();
                     activeKeys.clear();
@@ -419,11 +427,19 @@ private:
     bool hasEvdevHwSnapshot_ = false;
     bool hasXi2HwSnapshot_ = false;
     std::deque<double> recentKeyTimes_;
+    std::unordered_set<PhysicalKey> soundDownKeys_;   // guarded by mu_: keys that already made their key-down sound
 
     void pushKey(PhysicalKey k, bool isDown, bool fromEvdev, uint16_t keycode) {
         if (k == PhysicalKey::None) return;
-        std::lock_guard<std::mutex> lk(mu_);
-        queue_.push_back({ false, fromEvdev, isDown, false, 0, k, keycode });
+        bool playSound = false;
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            queue_.push_back({ false, fromEvdev, isDown, false, 0, k, keycode });
+            if (isDown) playSound = soundDownKeys_.insert(k).second;
+            else soundDownKeys_.erase(k);
+        }
+        // Outside the lock: opening the audio device after a pause can take ~0.1 s.
+        if (playSound && onKeySound) onKeySound(k);
     }
 
     void pushMouseBtn(int btn, bool isDown, bool fromEvdev) {
@@ -467,6 +483,10 @@ private:
     }
 
     void forceReleaseKey(PhysicalKey key) {
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            soundDownKeys_.erase(key);
+        }
         evdevKeys_.erase(key);
         xi2Keys_.erase(key);
         activeKeys.erase(key);

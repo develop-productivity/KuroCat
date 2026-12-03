@@ -11,7 +11,7 @@ g++ -std=c++17 -O2 -Wall -Wextra \
     "$ROOT/src/main.cpp" \
     -o "$OUT" \
     $(pkg-config --cflags --libs gtk+-3.0 cairo x11 xi) \
-    -lpthread
+    -lpthread -ldl -lm   # -ldl: miniaudio loads PulseAudio/ALSA at runtime (shared/KeySoundEngine.hpp)
 
 strip "$OUT" || true
 

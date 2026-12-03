@@ -27,6 +27,7 @@
 #include "GamepadInput.hpp"
 #include "CatRenderer.hpp"
 #include "SkinLibrary.hpp"
+#include "../../shared/KeySoundEngine.hpp"   // compiles miniaudio: only included here
 
 #include <sys/stat.h>
 #include <sys/file.h>
@@ -127,7 +128,18 @@ struct LinuxApp {
     GtkWidget* setObsCombo = nullptr;
     GtkWidget* setObsHideChk = nullptr;
     GtkWidget* setLangCombo = nullptr;
+    GtkWidget* setKeySoundChk = nullptr;
+    GtkWidget* setKeySoundMuteFsChk = nullptr;
+    GtkWidget* setKeySoundPackCombo = nullptr;
+    GtkWidget* setKeySoundVolSlider = nullptr;
+    GtkWidget* setKeySoundVolLabel = nullptr;
+    std::vector<std::string> keySoundPackIds;   // matches setKeySoundPackCombo rows
     bool settingsUpdating = false;
+
+    kuro_sound::KeySoundEngine keySound;
+    std::atomic<bool> keySoundMutedNow{false};   // another window is fullscreen and "mute in fullscreen" is on
+    double lastKeySoundTick = 0.0;
+    double lastKeySoundPreview = 0.0;
 
     bool isVisible = true;
     bool hiddenByFullscreen = false;
@@ -574,6 +586,117 @@ static void openUrlInBrowser(const std::string& url) {
         execlp("xdg-open", "xdg-open", url.c_str(), nullptr);
         _exit(127);
     }
+}
+
+// ---- Key sounds (docs/design/keyboard-sound.md) ----
+
+static std::string keySoundsDir() {
+    const char* xdg = std::getenv("XDG_DATA_HOME");
+    std::string base;
+    if (xdg && xdg[0] == '/') base = xdg;
+    else {
+        const char* home = std::getenv("HOME");
+        base = std::string(home ? home : "/tmp") + "/.local/share";
+    }
+    return base + "/kurocat/sounds";
+}
+
+struct KeySoundPackEntry { std::string id, name; };
+
+/// The built-in pack first, then every folder in keySoundsDir() that has a readable pack.json.
+static std::vector<KeySoundPackEntry> listKeySoundPacks(int lang) {
+    std::vector<KeySoundPackEntry> packs;
+    packs.push_back({ kuro_sound::SynthPackId, kuro_sound::synthPackName(lang) });
+    std::vector<KeySoundPackEntry> found;
+    std::string dir = keySoundsDir();
+    if (DIR* d = opendir(dir.c_str())) {
+        while (dirent* e = readdir(d)) {
+            std::string folder = e->d_name;
+            if (folder.empty() || folder[0] == '.') continue;
+            kuro_sound::SoundPackSpec spec;
+            std::string err;
+            if (!kuro_sound::SoundPackSpec::loadFile(dir + "/" + folder + "/pack.json", spec, err)) continue;
+            std::string name = spec.displayName(lang);
+            found.push_back({ folder, name.empty() ? folder : name });
+        }
+        closedir(d);
+    }
+    std::sort(found.begin(), found.end(), [](const KeySoundPackEntry& a, const KeySoundPackEntry& b) { return a.name < b.name; });
+    packs.insert(packs.end(), found.begin(), found.end());
+    return packs;
+}
+
+static kuro_sound::SoundGroup keySoundGroupFor(PhysicalKey k) {
+    using kuro_sound::SoundGroup;
+    switch (k) {
+        case PhysicalKey::Space: return SoundGroup::Space;
+        case PhysicalKey::Enter: return SoundGroup::Enter;
+        case PhysicalKey::Backspace:
+        case PhysicalKey::ForwardDelete: return SoundGroup::Backspace;
+        case PhysicalKey::LeftShift: case PhysicalKey::RightShift:
+        case PhysicalKey::LeftControl: case PhysicalKey::RightControl:
+        case PhysicalKey::LeftOption: case PhysicalKey::RightOption:
+        case PhysicalKey::LeftCommand: case PhysicalKey::RightCommand:
+        case PhysicalKey::CapsLock: case PhysicalKey::Fn: return SoundGroup::Modifier;
+        default: return SoundGroup::Default;
+    }
+}
+
+/// Loads the pack named in the settings. On failure the built-in clicks are used and `error` says why.
+static bool loadKeySoundPack(LinuxApp& app, const std::string& id, std::string& error) {
+    if (id == kuro_sound::SynthPackId) { app.keySound.useSynthPack(); return true; }
+    return app.keySound.loadPackFolder(keySoundsDir() + "/" + id, error);
+}
+
+static void applyKeySoundSettings(LinuxApp& app) {
+    app.keySound.setVolume((float)app.settings.keySoundVolume / 100.0f);
+    app.keySound.setEnabled(app.settings.keySoundEnabled);
+}
+
+/// One click so the user hears a change right away (pack switched, volume moved, sound turned on).
+static void previewKeySound(LinuxApp& app) {
+    double now = nowSeconds();
+    if (!app.settings.keySoundEnabled || now - app.lastKeySoundPreview < 0.12) return;
+    app.lastKeySoundPreview = now;
+    app.keySound.trigger(kuro_sound::SoundGroup::Default);
+}
+
+/// About twice a second from the frame tick (also while the cat is hidden): fullscreen mute + idle device close.
+static void keySoundHousekeeping(LinuxApp& app, double now) {
+    if (now - app.lastKeySoundTick < 0.5) return;
+    app.lastKeySoundTick = now;
+    bool mute = false;
+    if (app.settings.keySoundEnabled && app.settings.keySoundMuteFullscreen) {
+        // The active window can vanish between the two X11 reads (BadWindow); trap so that never quits the app.
+        GdkDisplay* dpy = gdk_display_get_default();
+        if (dpy && GDK_IS_X11_DISPLAY(dpy)) {
+            gdk_x11_display_error_trap_push(dpy);
+            mute = isOtherWindowFullscreen(app);
+            if (gdk_x11_display_error_trap_pop(dpy) != 0) mute = false;
+        }
+    }
+    app.keySoundMutedNow = mute;
+    // Mouse moving or typing: keep the audio device open (opened in the background) so keystrokes never wait for it.
+    if (app.settings.keySoundEnabled && !mute && now - app.input.lastAnyInputTime() < 1.0) app.keySound.keepAlive();
+    app.keySound.tick();
+}
+
+static void refreshKeySoundPackCombo(LinuxApp& app) {
+    if (!app.setKeySoundPackCombo) return;
+    bool was = app.settingsUpdating;
+    app.settingsUpdating = true;
+    const int lang = kuro_i18n::clampLanguage(app.settings.language);
+    auto packs = listKeySoundPacks(lang);
+    gtk_combo_box_text_remove_all(GTK_COMBO_BOX_TEXT(app.setKeySoundPackCombo));
+    app.keySoundPackIds.clear();
+    int sel = 0;
+    for (size_t i = 0; i < packs.size(); ++i) {
+        gtk_combo_box_text_append_text(GTK_COMBO_BOX_TEXT(app.setKeySoundPackCombo), packs[i].name.c_str());
+        app.keySoundPackIds.push_back(packs[i].id);
+        if (packs[i].id == app.settings.keySoundPack) sel = (int)i;
+    }
+    gtk_combo_box_set_active(GTK_COMBO_BOX(app.setKeySoundPackCombo), sel);
+    app.settingsUpdating = was;
 }
 
 struct LinuxUpdateResult {
@@ -1877,6 +2000,15 @@ static void refreshSettingsWindow(LinuxApp& app) {
         gtk_widget_set_sensitive(app.setResetSkinsDirBtn, SkinLibrary::isUsingCustomDir() ? TRUE : FALSE);
     }
 
+    setChk(app.setKeySoundChk, app.settings.keySoundEnabled);
+    setChk(app.setKeySoundMuteFsChk, app.settings.keySoundMuteFullscreen);
+    refreshKeySoundPackCombo(app);
+    if (app.setKeySoundVolSlider && app.setKeySoundVolLabel) {
+        gtk_range_set_value(GTK_RANGE(app.setKeySoundVolSlider), app.settings.keySoundVolume);
+        char buf[16]; std::snprintf(buf, sizeof(buf), "%d%%", app.settings.keySoundVolume);
+        gtk_label_set_text(GTK_LABEL(app.setKeySoundVolLabel), buf);
+    }
+
     app.settingsUpdating = false;
 }
 
@@ -1957,6 +2089,12 @@ static void showSettingsWindow() {
         g_app->setBadgesChk = g_app->setMouseBadgesChk = g_app->setLegendsChk = g_app->setMarqueeChk = g_app->setSkinSwapChk = g_app->setLevelKeyboardChk = g_app->setTypingLimbCombo = nullptr;
         g_app->setTabletCombo = g_app->setTopmostChk = g_app->setAutohideChk = g_app->setAutoHeadphonesChk = g_app->setClickThroughChk = nullptr;
         g_app->setAutostartChk = g_app->setHighFpsChk = g_app->setObsCombo = g_app->setObsHideChk = g_app->setLangCombo = nullptr;
+        g_app->setKeySoundChk = g_app->setKeySoundMuteFsChk = g_app->setKeySoundPackCombo = g_app->setKeySoundVolSlider = g_app->setKeySoundVolLabel = nullptr;
+    }), nullptr);
+    // Coming back from the file manager: pick up sound packs that were just added.
+    g_signal_connect(win, "focus-in-event", G_CALLBACK(+[](GtkWidget*, GdkEvent*, gpointer) -> gboolean {
+        if (g_app) refreshKeySoundPackCombo(*g_app);
+        return FALSE;
     }), nullptr);
 
     GtkWidget* outer = gtk_box_new(GTK_ORIENTATION_VERTICAL, 10);
@@ -2368,6 +2506,75 @@ static void showSettingsWindow() {
             g_app->settings.save();
         }),nullptr);
         gtk_grid_attach(GTK_GRID(g),app.setGamepadCombo,1,r++,2,1);
+
+        // Key sounds
+        gtk_grid_attach(GTK_GRID(g), gtk_separator_new(GTK_ORIENTATION_HORIZONTAL), 0, r++, 3, 1);
+        app.setKeySoundChk = gtk_check_button_new_with_label(tr("键盘音效（打字时播放按键声）", "Keyboard Sounds (Click as You Type)", "Звук клавиш при наборе"));
+        g_signal_connect(app.setKeySoundChk, "toggled", G_CALLBACK(+[](GtkToggleButton* b, gpointer) {
+            if (g_app->settingsUpdating) return;
+            g_app->settings.keySoundEnabled = gtk_toggle_button_get_active(b);
+            g_app->settings.save();
+            applyKeySoundSettings(*g_app);
+            previewKeySound(*g_app);
+        }), nullptr);
+        app.setKeySoundMuteFsChk = gtk_check_button_new_with_label(tr("全屏应用时静音", "Mute When an App Is Fullscreen", "Без звука в полноэкранных приложениях"));
+        g_signal_connect(app.setKeySoundMuteFsChk, "toggled", G_CALLBACK(+[](GtkToggleButton* b, gpointer) {
+            if (g_app->settingsUpdating) return;
+            g_app->settings.keySoundMuteFullscreen = gtk_toggle_button_get_active(b);
+            g_app->settings.save();
+            g_app->lastKeySoundTick = 0.0;   // re-check fullscreen on the next frame
+        }), nullptr);
+        gtk_grid_attach(GTK_GRID(g), app.setKeySoundChk, 0, r, 1, 1);
+        gtk_grid_attach(GTK_GRID(g), app.setKeySoundMuteFsChk, 1, r++, 2, 1);
+
+        gtk_grid_attach(GTK_GRID(g), leftLabel(tr("音效包", "Sound Pack", "Набор звуков")), 0, r, 1, 1);
+        app.setKeySoundPackCombo = gtk_combo_box_text_new();
+        gtk_widget_set_hexpand(app.setKeySoundPackCombo, TRUE);
+        g_signal_connect(app.setKeySoundPackCombo, "changed", G_CALLBACK(+[](GtkComboBox* cb, gpointer) {
+            if (g_app->settingsUpdating) return;
+            int idx = gtk_combo_box_get_active(cb);
+            if (idx < 0 || idx >= (int)g_app->keySoundPackIds.size()) return;
+            const std::string id = g_app->keySoundPackIds[(size_t)idx];
+            if (id == g_app->settings.keySoundPack) return;
+            std::string error;
+            if (!loadKeySoundPack(*g_app, id, error)) {
+                showMessage(GTK_MESSAGE_ERROR, T("无法使用这个音效包", "Couldn't use this sound pack", "Не удалось использовать этот набор звуков"), id + ": " + error);
+                refreshKeySoundPackCombo(*g_app);   // back to the pack still in use
+                return;
+            }
+            g_app->settings.keySoundPack = id;
+            g_app->settings.save();
+            previewKeySound(*g_app);
+        }), nullptr);
+        gtk_grid_attach(GTK_GRID(g), app.setKeySoundPackCombo, 1, r, 1, 1);
+        GtkWidget* soundDirBtn = gtk_button_new_with_label(tr("打开文件夹…", "Open Folder…", "Открыть папку…"));
+        gtk_widget_set_tooltip_text(soundDirBtn, (std::string(tr("把音效包文件夹（含 pack.json 和 WAV）放到这里：", "Put sound pack folders (pack.json + WAV files) here: ", "Поместите сюда папки наборов звуков (pack.json + WAV): ")) + keySoundsDir()).c_str());
+        g_signal_connect(soundDirBtn, "clicked", G_CALLBACK(+[](GtkButton*, gpointer) {
+            std::string dir = keySoundsDir();
+            g_mkdir_with_parents(dir.c_str(), 0755);
+            openUrlInBrowser(dir);
+        }), nullptr);
+        gtk_grid_attach(GTK_GRID(g), soundDirBtn, 2, r++, 1, 1);
+
+        gtk_grid_attach(GTK_GRID(g), leftLabel(tr("音效音量", "Sound Volume", "Громкость звука")), 0, r, 1, 1);
+        app.setKeySoundVolSlider = gtk_scale_new_with_range(GTK_ORIENTATION_HORIZONTAL, 0.0, 100.0, 1.0);
+        gtk_scale_set_draw_value(GTK_SCALE(app.setKeySoundVolSlider), FALSE);
+        gtk_widget_set_hexpand(app.setKeySoundVolSlider, TRUE);
+        g_signal_connect(app.setKeySoundVolSlider, "value-changed", G_CALLBACK(+[](GtkRange* range, gpointer) {
+            if (g_app->settingsUpdating) return;
+            int pct = (int)std::lround(gtk_range_get_value(range));
+            g_app->settings.keySoundVolume = std::clamp(pct, 0, 100);
+            g_app->settings.save();
+            applyKeySoundSettings(*g_app);
+            previewKeySound(*g_app);
+            if (g_app->setKeySoundVolLabel) {
+                char buf[16]; std::snprintf(buf, sizeof(buf), "%d%%", g_app->settings.keySoundVolume);
+                gtk_label_set_text(GTK_LABEL(g_app->setKeySoundVolLabel), buf);
+            }
+        }), nullptr);
+        gtk_grid_attach(GTK_GRID(g), app.setKeySoundVolSlider, 1, r, 1, 1);
+        app.setKeySoundVolLabel = gtk_label_new("60%");
+        gtk_grid_attach(GTK_GRID(g), app.setKeySoundVolLabel, 2, r++, 1, 1);
     }
 
     // Tab 3: System
@@ -2672,6 +2879,17 @@ static void showPopupMenu(LinuxApp& app, GdkEventButton* evt) {
             refreshSettingsWindow(*g_app);
         }), nullptr);
         gtk_menu_shell_append(GTK_MENU_SHELL(menu), lvlItem);
+    }
+    {
+        GtkWidget* sndItem = gtk_check_menu_item_new_with_label(tr("键盘音效 🔊", "Keyboard Sounds 🔊", "Звук клавиш 🔊"));
+        gtk_check_menu_item_set_active(GTK_CHECK_MENU_ITEM(sndItem), app.settings.keySoundEnabled);
+        g_signal_connect(sndItem, "toggled", G_CALLBACK(+[](GtkCheckMenuItem* item, gpointer) {
+            g_app->settings.keySoundEnabled = gtk_check_menu_item_get_active(item);
+            g_app->settings.save();
+            applyKeySoundSettings(*g_app);
+            refreshSettingsWindow(*g_app);
+        }), nullptr);
+        gtk_menu_shell_append(GTK_MENU_SHELL(menu), sndItem);
     }
 
     addAction(tr("⚙️ 设置…", "⚙️ Settings…", "⚙️ Настройки…"), G_CALLBACK(+[](GtkMenuItem*, gpointer) {
@@ -3247,6 +3465,7 @@ static void updateGamepad(LinuxApp& app,double now,float dt,bool supportsGamepad
 
 static gboolean onFrameTick(gpointer) {
     if (!g_app) return G_SOURCE_REMOVE;
+    keySoundHousekeeping(*g_app, nowSeconds());
     if (!g_app->isVisible) {
         guint want = desiredFrameIntervalMs(*g_app);
         if (want != g_frameIntervalMs) { scheduleFrames(want); return G_SOURCE_REMOVE; }
@@ -3607,6 +3826,18 @@ int main(int argc, char** argv) {
         auto label = app.settings.showKeyBadges ? layoutKeyBadge(k, keycode) : std::string{};
         app.physics.triggerKeyDown(k, app.settings, activeSkin(app).typingStyle, &app.input, label);
     };
+    {
+        std::string error;
+        if (!loadKeySoundPack(app, app.settings.keySoundPack, error)) {
+            std::fprintf(stderr, "KuroCat: key sound pack \"%s\": %s (using the built-in clicks)\n", app.settings.keySoundPack.c_str(), error.c_str());
+            app.keySound.useSynthPack();
+        }
+        applyKeySoundSettings(app);
+    }
+    app.input.onKeySound = [&](PhysicalKey k) {   // input thread
+        if (app.keySoundMutedNow) return;
+        app.keySound.trigger(keySoundGroupFor(k));
+    };
     app.input.onMouseClick = [&](int btn, bool down) {
         if (down) dismissEditBoxOnOutsideClick(app);
         app.physics.triggerMouseClick(btn, down, app.settings, activeSkin(app).renderStyle);
@@ -3699,6 +3930,7 @@ int main(int argc, char** argv) {
     stopMusicPoller();
     CatSettings::saveStats(app.statsDay, app.input.totalKeystrokesToday, app.physics.totalPetSessions);
     app.input.stop();
+    app.keySound.setEnabled(false);   // closes the audio device
     releaseSingleInstance();
     g_app = nullptr;
     return 0;
