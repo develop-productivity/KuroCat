@@ -8,7 +8,8 @@
 // Typical use:
 //   KeySoundEngine snd;            snd.useSynthPack();   snd.setVolume(0.6f);   snd.setEnabled(true);
 //   on each real key-down:         snd.trigger(SoundGroup::Space, pan);         // any thread, see trigger()
-//   about once per second:         snd.tick();                                    // closes the device when idle
+//   while the user is active:      snd.keepAlive();   // mouse moving / typing: opens the device early, in the background
+//   about once per second:         snd.tick();        // closes the device after 30 s without activity
 #pragma once
 
 // ---- miniaudio: only what we use ----
@@ -40,6 +41,7 @@
 #include <memory>
 #include <mutex>
 #include <string>
+#include <thread>
 #include <vector>
 #if defined(_WIN32)
   #include <windows.h>
@@ -55,6 +57,7 @@ public:
 
     KeySoundEngine() : mixer_(SampleRate) {}
     ~KeySoundEngine() {
+        if (opener_.joinable()) opener_.join();
         std::lock_guard<std::mutex> lk(mu_);
         closeDevice();
     }
@@ -74,7 +77,7 @@ public:
     /// 0..1, applies immediately.
     void setVolume(float v) { mixer_.setVolume(v); }
 
-    /// Seconds without keystrokes before the device is closed (default 30).
+    /// Seconds without keystrokes or keepAlive() before the device is closed (default 30).
     void setIdleTimeout(double seconds) { idleTimeout_ = seconds; }
 
     /// Use the built-in synthesized clicks.
@@ -116,7 +119,7 @@ public:
     void trigger(SoundGroup g, float pan = 0.0f) {
         std::lock_guard<std::mutex> lk(mu_);
         if (!enabled_) return;
-        lastTrigger_ = now();
+        lastActivity_ = now();
         if (!deviceOpen_) {
             if (deviceFailed_) return;        // no device; tick() allows a retry after 10 s
             openDevice();
@@ -125,12 +128,28 @@ public:
         mixer_.trigger(g, pan);               // the callback picks it up on its next buffer
     }
 
+    /// The user is active (mouse moving, typing): keep the device open, and if it is closed start opening it
+    /// on a background thread so the next keystroke doesn't wait for it. Never blocks; call from any thread.
+    void keepAlive() {
+        std::lock_guard<std::mutex> lk(mu_);
+        if (!enabled_) return;
+        lastActivity_ = now();
+        if (deviceOpen_ || deviceFailed_ || opening_) return;
+        opening_ = true;
+        if (opener_.joinable()) opener_.join();   // the previous opener already finished (opening_ was false)
+        opener_ = std::thread([this] {
+            std::lock_guard<std::mutex> lk2(mu_);
+            if (enabled_ && !deviceOpen_ && !deviceFailed_) openDevice();
+            opening_ = false;
+        });
+    }
+
     /// Call periodically (e.g. once per second) from any thread: closes the device after the idle timeout,
     /// and retries a failed device every 10 s (e.g. headphones plugged in later).
     void tick() {
         std::lock_guard<std::mutex> lk(mu_);
         double t = now();
-        if (deviceOpen_ && t - lastTrigger_ > idleTimeout_) closeDevice();
+        if (deviceOpen_ && t - lastActivity_ > idleTimeout_) closeDevice();
         if (deviceFailed_ && t - lastFailure_ > 10.0) deviceFailed_ = false;
     }
 
@@ -258,7 +277,9 @@ private:
     std::atomic<bool> deviceOpen_{false};
     std::atomic<bool> deviceFailed_{false};
     std::atomic<bool> enabled_{true};
-    double lastTrigger_ = 0.0;
+    std::thread opener_;          // background device open started by keepAlive()
+    bool opening_ = false;        // mu_
+    double lastActivity_ = 0.0;   // last trigger() or keepAlive()
     double lastFailure_ = 0.0;
     double idleTimeout_ = 30.0;
 };
