@@ -49,6 +49,24 @@
 
 namespace kuro_sound {
 
+/// Sound group for a key. `Key` is the platform's PhysicalKey enum (Windows and Linux use the same names),
+/// so all ports map keys identically.
+template <typename Key>
+inline SoundGroup soundGroupForKey(Key k) {
+    switch (k) {
+        case Key::Space: return SoundGroup::Space;
+        case Key::Enter: return SoundGroup::Enter;
+        case Key::Backspace:
+        case Key::ForwardDelete: return SoundGroup::Backspace;
+        case Key::LeftShift: case Key::RightShift:
+        case Key::LeftControl: case Key::RightControl:
+        case Key::LeftOption: case Key::RightOption:
+        case Key::LeftCommand: case Key::RightCommand:
+        case Key::CapsLock: case Key::Fn: return SoundGroup::Modifier;
+        default: return SoundGroup::Default;
+    }
+}
+
 class KeySoundEngine {
 public:
     static constexpr int SampleRate = 48000;
@@ -224,7 +242,8 @@ private:
         if (wn <= 0) return false;
         std::wstring wpath((size_t)wn, L'\0');
         MultiByteToWideChar(CP_UTF8, 0, utf8Path.c_str(), -1, &wpath[0], wn);
-        FILE* f = _wfopen(wpath.c_str(), L"rb");
+        FILE* f = nullptr;
+        if (_wfopen_s(&f, wpath.c_str(), L"rb") != 0) f = nullptr;
 #else
         FILE* f = std::fopen(utf8Path.c_str(), "rb");
 #endif

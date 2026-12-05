@@ -626,22 +626,6 @@ static std::vector<KeySoundPackEntry> listKeySoundPacks(int lang) {
     return packs;
 }
 
-static kuro_sound::SoundGroup keySoundGroupFor(PhysicalKey k) {
-    using kuro_sound::SoundGroup;
-    switch (k) {
-        case PhysicalKey::Space: return SoundGroup::Space;
-        case PhysicalKey::Enter: return SoundGroup::Enter;
-        case PhysicalKey::Backspace:
-        case PhysicalKey::ForwardDelete: return SoundGroup::Backspace;
-        case PhysicalKey::LeftShift: case PhysicalKey::RightShift:
-        case PhysicalKey::LeftControl: case PhysicalKey::RightControl:
-        case PhysicalKey::LeftOption: case PhysicalKey::RightOption:
-        case PhysicalKey::LeftCommand: case PhysicalKey::RightCommand:
-        case PhysicalKey::CapsLock: case PhysicalKey::Fn: return SoundGroup::Modifier;
-        default: return SoundGroup::Default;
-    }
-}
-
 /// Loads the pack named in the settings. On failure the built-in clicks are used and `error` says why.
 static bool loadKeySoundPack(LinuxApp& app, const std::string& id, std::string& error) {
     if (id == kuro_sound::SynthPackId) { app.keySound.useSynthPack(); return true; }
@@ -3836,7 +3820,7 @@ int main(int argc, char** argv) {
     }
     app.input.onKeySound = [&](PhysicalKey k) {   // input thread
         if (app.keySoundMutedNow) return;
-        app.keySound.trigger(keySoundGroupFor(k));
+        app.keySound.trigger(kuro_sound::soundGroupForKey(k));
     };
     app.input.onMouseClick = [&](int btn, bool down) {
         if (down) dismissEditBoxOnOutsideClick(app);

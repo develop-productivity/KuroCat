@@ -94,6 +94,12 @@ struct CatSettings {
     std::string customKeyboard;
     // User-chosen skins directory (UTF-8); empty = default %APPDATA%\KuroCat\skins.
     std::string customSkinsDir;
+    // Key sounds (docs/design/keyboard-sound.md §6). keySoundPack (UTF-8): "builtin:synth-click" or a folder
+    // name in %APPDATA%\KuroCat\sounds.
+    bool keySoundEnabled = false;
+    std::string keySoundPack = "builtin:synth-click";
+    int keySoundVolume = 60;   // 0..100
+    bool keySoundMuteFullscreen = true;
     int posX = -99999;
     int posY = -99999;
 
@@ -201,6 +207,21 @@ struct CatSettings {
                 }
             }
         }
+        keySoundEnabled  = readDword(L"KeySoundEnabled", 0) != 0;
+        keySoundVolume   = std::clamp((int)readDword(L"KeySoundVolume", 60), 0, 100);
+        keySoundMuteFullscreen = readDword(L"KeySoundMuteFullscreen", 1) != 0;
+        {
+            wchar_t buf[260] = {0};
+            DWORD type = 0, sz = sizeof(buf) - sizeof(wchar_t);
+            if (RegQueryValueExW(hKey, L"KeySoundPack", nullptr, &type, (LPBYTE)buf, &sz) == ERROR_SUCCESS && type == REG_SZ && buf[0]) {
+                int len = WideCharToMultiByte(CP_UTF8, 0, buf, -1, nullptr, 0, nullptr, nullptr);
+                if (len > 1) {
+                    std::string v((size_t)(len - 1), '\0');
+                    WideCharToMultiByte(CP_UTF8, 0, buf, -1, &v[0], len, nullptr, nullptr);
+                    if (v.find_first_of("/\\") == std::string::npos && v != "." && v != "..") keySoundPack = v;
+                }
+            }
+        }
         DWORD hasPos     = readDword(L"HasPos", 0);
         if (hasPos) {
             posX = (int)readDword(L"PosX", 0);
@@ -273,6 +294,18 @@ struct CatSettings {
                 }
             }
             RegSetValueExW(hKey, L"CustomSkinsDir", 0, REG_SZ, (const BYTE*)dirW.c_str(), (DWORD)((dirW.size() + 1) * sizeof(wchar_t)));
+        }
+        writeDword(L"KeySoundEnabled", keySoundEnabled ? 1 : 0);
+        writeDword(L"KeySoundVolume", (DWORD)keySoundVolume);
+        writeDword(L"KeySoundMuteFullscreen", keySoundMuteFullscreen ? 1 : 0);
+        {
+            std::wstring packW;
+            int len = MultiByteToWideChar(CP_UTF8, 0, keySoundPack.data(), (int)keySoundPack.size(), nullptr, 0);
+            if (len > 0) {
+                packW.assign((size_t)len, L'\0');
+                MultiByteToWideChar(CP_UTF8, 0, keySoundPack.data(), (int)keySoundPack.size(), &packW[0], len);
+            }
+            RegSetValueExW(hKey, L"KeySoundPack", 0, REG_SZ, (const BYTE*)packW.c_str(), (DWORD)((packW.size() + 1) * sizeof(wchar_t)));
         }
         if (posX != -99999 && posY != -99999) {
             writeDword(L"HasPos", 1);

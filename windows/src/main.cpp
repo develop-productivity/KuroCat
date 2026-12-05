@@ -45,6 +45,7 @@ using std::max;
 #include "GamepadInput.hpp"
 #include "CatRenderer.hpp"
 #include "SkinLibrary.hpp"
+#include "../../shared/KeySoundEngine.hpp"   // compiles miniaudio: only included here
 
 #ifndef WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY
 #define WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY 4
@@ -102,6 +103,7 @@ enum MenuCmd : UINT {
     CMD_TOGGLE_TAIL,
     CMD_TOGGLE_MARQUEE,
     CMD_TOGGLE_LEVEL_KEYBOARD,
+    CMD_TOGGLE_KEY_SOUND,
     CMD_TOGGLE_PET,
     CMD_OBS_OFF,
     CMD_OBS_TRANSPARENT,
@@ -337,6 +339,12 @@ struct AppState {
     double nextFrameTime = 0.0;
     double lastRenderTime = 0.0;
     double nextHousekeepingTime = 0.0;
+
+    // Key sounds (docs/design/keyboard-sound.md)
+    kuro_sound::KeySoundEngine keySound;
+    bool keySoundMutedNow = false;               // another app is fullscreen and "mute in fullscreen" is on
+    std::vector<std::string> keySoundPackIds;    // rows of the settings sound pack combo
+    double lastKeySoundPreview = 0.0;
     double pendingTopmostTime = 0.0;
     int ulwFailures = 0;
     bool isElevated = false;
@@ -391,6 +399,63 @@ struct AppState {
 };
 
 AppState* g_app = nullptr;
+
+// ---- Key sounds (docs/design/keyboard-sound.md) ----
+
+static std::wstring keySoundsDir() { return SkinLibrary::baseDir() + L"\\sounds"; }
+
+struct KeySoundPackEntry { std::string id; std::wstring name; };
+
+/// The built-in pack first, then every folder in keySoundsDir() that has a valid pack.json.
+static std::vector<KeySoundPackEntry> listKeySoundPacks(int lang) {
+    std::vector<KeySoundPackEntry> packs;
+    packs.push_back({ kuro_sound::SynthPackId, utf8ToWide(kuro_sound::synthPackName(lang)) });
+    std::vector<KeySoundPackEntry> found;
+    WIN32_FIND_DATAW fd = {};
+    HANDLE h = FindFirstFileW((keySoundsDir() + L"\\*").c_str(), &fd);
+    if (h != INVALID_HANDLE_VALUE) {
+        do {
+            if (!(fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) || fd.cFileName[0] == L'.') continue;
+            std::wstring json = keySoundsDir() + L"\\" + fd.cFileName + L"\\pack.json";
+            FILE* f = nullptr;
+            if (_wfopen_s(&f, json.c_str(), L"rb") != 0) f = nullptr;
+            if (!f) continue;
+            std::string bytes;
+            char buf[4096];
+            size_t n;
+            while ((n = std::fread(buf, 1, sizeof buf, f)) > 0 && bytes.size() <= kuro_sound::SoundPackSpec::MaxFileBytes) bytes.append(buf, n);
+            std::fclose(f);
+            kuro_sound::SoundPackSpec spec;
+            std::string err;
+            if (!kuro_sound::SoundPackSpec::parse(bytes, spec, err)) continue;
+            std::string name = spec.displayName(lang);
+            found.push_back({ wideToUtf8(fd.cFileName), name.empty() ? std::wstring(fd.cFileName) : utf8ToWide(name) });
+        } while (FindNextFileW(h, &fd));
+        FindClose(h);
+    }
+    std::sort(found.begin(), found.end(), [](const KeySoundPackEntry& a, const KeySoundPackEntry& b) { return a.name < b.name; });
+    packs.insert(packs.end(), found.begin(), found.end());
+    return packs;
+}
+
+/// Loads a pack by id. On failure the current pack stays and `error` says why.
+static bool loadKeySoundPack(AppState& app, const std::string& id, std::string& error) {
+    if (id == kuro_sound::SynthPackId) { app.keySound.useSynthPack(); return true; }
+    return app.keySound.loadPackFolder(wideToUtf8(keySoundsDir()) + "/" + id, error);
+}
+
+static void applyKeySoundSettings(AppState& app) {
+    app.keySound.setVolume((float)app.settings.keySoundVolume / 100.0f);
+    app.keySound.setEnabled(app.settings.keySoundEnabled);
+}
+
+/// One click so a change is heard right away (pack switched, volume moved, sound turned on).
+static void previewKeySound(AppState& app) {
+    double now = nowSeconds();
+    if (!app.settings.keySoundEnabled || now - app.lastKeySoundPreview < 0.12) return;
+    app.lastKeySoundPreview = now;
+    app.keySound.trigger(kuro_sound::SoundGroup::Default);
+}
 
 HICON createCatTrayIcon();
 
@@ -1445,6 +1510,12 @@ void housekeeping(AppState& app) {
     bool fullscreenFg = isForegroundFullscreen(app.hwnd);
     bool obsBg = (app.settings.obsCaptureMode > 0 && app.settings.obsHideDesktop);
 
+    // Key sounds: fullscreen mute; keep the audio device open (opened in the background) while the user is
+    // active so keystrokes never wait for it; close it after 30 s idle so it never blocks system sleep.
+    app.keySoundMutedNow = app.settings.keySoundEnabled && app.settings.keySoundMuteFullscreen && fullscreenFg;
+    if (app.settings.keySoundEnabled && !app.keySoundMutedNow && now - std::max(app.input.lastKeyActivityTime, std::max(app.input.lastMouseMoveTime, app.input.lastMouseClickTime)) < 1.0) app.keySound.keepAlive();
+    app.keySound.tick();
+
     // Fullscreen auto-hide (PPT slideshow, fullscreen video, games)
     if (app.isVisible && app.settings.autoHideFullscreen && !obsBg) {
         if (fullscreenFg) {
@@ -2463,6 +2534,12 @@ enum CtrlId : int {
     ID_BTN_CHOOSE_SKINS_DIR,
     ID_BTN_OPEN_SKINS_DIR,
     ID_BTN_RESET_SKINS_DIR,
+    ID_CHK_KEY_SOUND,
+    ID_CHK_KEY_SOUND_MUTE_FS,
+    ID_KEY_SOUND_PACK_COMBO,
+    ID_BTN_KEY_SOUND_DIR,
+    ID_KEY_SOUND_VOL_SCROLL,
+    ID_KEY_SOUND_VOL_VAL,
     ID_TAB_0,
     ID_TAB_1,
     ID_TAB_2,
@@ -2491,6 +2568,25 @@ void applyDwmDarkTitleBar(HWND hwnd, bool dark) {
         if (FAILED(fn(hwnd, 20, &v, sizeof(v)))) fn(hwnd, 19, &v, sizeof(v));
     }
     FreeLibrary(dwm);
+}
+
+/// Fills the sound pack combo from disk (built-in first) and selects the pack in use.
+void refreshKeySoundPackCombo(AppState& app) {
+    HWND cb = app.settingsWnd ? GetDlgItem(app.settingsWnd, ID_KEY_SOUND_PACK_COMBO) : nullptr;
+    if (!cb) return;
+    bool was = app.settingsUpdating;
+    app.settingsUpdating = true;
+    auto packs = listKeySoundPacks(app.settings.language);
+    SendMessageW(cb, CB_RESETCONTENT, 0, 0);
+    app.keySoundPackIds.clear();
+    int sel = 0;
+    for (size_t i = 0; i < packs.size(); ++i) {
+        SendMessageW(cb, CB_ADDSTRING, 0, (LPARAM)packs[i].name.c_str());
+        app.keySoundPackIds.push_back(packs[i].id);
+        if (packs[i].id == app.settings.keySoundPack) sel = (int)i;
+    }
+    SendMessageW(cb, CB_SETCURSEL, (WPARAM)sel, 0);
+    app.settingsUpdating = was;
 }
 
 void rebuildCombosAndSync(AppState& app) {
@@ -2646,6 +2742,16 @@ void rebuildCombosAndSync(AppState& app) {
     if (HWND hResetDir = GetDlgItem(hwnd, ID_BTN_RESET_SKINS_DIR)) {
         EnableWindow(hResetDir, SkinLibrary::isUsingCustomDir() ? TRUE : FALSE);
         InvalidateRect(hResetDir, nullptr, TRUE);
+    }
+
+    setChk(ID_CHK_KEY_SOUND, app.settings.keySoundEnabled);
+    setChk(ID_CHK_KEY_SOUND_MUTE_FS, app.settings.keySoundMuteFullscreen);
+    refreshKeySoundPackCombo(app);
+    SetScrollPos(GetDlgItem(hwnd, ID_KEY_SOUND_VOL_SCROLL), SB_CTL, app.settings.keySoundVolume, TRUE);
+    {
+        wchar_t vBuf[16] = {};
+        swprintf_s(vBuf, L"%d%%", app.settings.keySoundVolume);
+        SetWindowTextW(GetDlgItem(hwnd, ID_KEY_SOUND_VOL_VAL), vBuf);
     }
 
     app.settingsUpdating = false;
@@ -2856,7 +2962,8 @@ LRESULT CALLBACK settingsWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPar
                 HWND ctl = (HWND)lParam;
                 int cid = ctl ? GetDlgCtrlID(ctl) : 0;
                 bool isMuted = (cid == settings_ui::ID_HEADER_SUB || cid == settings_ui::ID_SKINS_DIR_PATH
-                             || cid == settings_ui::ID_SCALE_VAL || cid == settings_ui::ID_ROT_VAL);
+                             || cid == settings_ui::ID_SCALE_VAL || cid == settings_ui::ID_ROT_VAL
+                             || cid == settings_ui::ID_KEY_SOUND_VOL_VAL);
                 SetBkMode(hdc, TRANSPARENT);
                 if (isMuted) {
                     SetTextColor(hdc, app->settingsDark ? RGB(152, 152, 159) : RGB(110, 110, 115));
@@ -2892,6 +2999,14 @@ LRESULT CALLBACK settingsWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPar
                 wchar_t buf[32] = {};
                 swprintf_s(buf, L"%d%%", cur);
                 SetWindowTextW(GetDlgItem(hwnd, settings_ui::ID_SCALE_VAL), buf);
+            } else if (id == settings_ui::ID_KEY_SOUND_VOL_SCROLL) {
+                app->settings.keySoundVolume = cur;
+                app->settings.saveToRegistry();
+                applyKeySoundSettings(*app);
+                previewKeySound(*app);
+                wchar_t buf[16] = {};
+                swprintf_s(buf, L"%d%%", cur);
+                SetWindowTextW(GetDlgItem(hwnd, settings_ui::ID_KEY_SOUND_VOL_VAL), buf);
             } else if (id == settings_ui::ID_ROT_SCROLL) {
                 if (std::abs(cur) <= 3) cur = 0;
                 else if (std::abs(cur - 90) <= 3) cur = 90;
@@ -3014,7 +3129,22 @@ LRESULT CALLBACK settingsWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPar
             if (code == CBN_SELCHANGE) {
                 int sel = (int)SendMessageW((HWND)lParam, CB_GETCURSEL, 0, 0);
                 if (sel < 0) return 0;
-                if (id == ID_GAMEPAD_COMBO) {
+                if (id == ID_KEY_SOUND_PACK_COMBO) {
+                    if (sel >= (int)app->keySoundPackIds.size()) return 0;
+                    const std::string packId = app->keySoundPackIds[(size_t)sel];
+                    if (packId == app->settings.keySoundPack) return 0;
+                    std::string error;
+                    if (!loadKeySoundPack(*app, packId, error)) {
+                        MessageBoxW(hwnd, utf8ToWide(packId + ": " + error).c_str(),
+                            pickLang(app->settings.language, L"无法使用这个音效包", L"Couldn't use this sound pack", L"Не удалось использовать этот набор звуков"),
+                            MB_OK | MB_ICONWARNING);
+                        refreshKeySoundPackCombo(*app);   // back to the pack still in use
+                        return 0;
+                    }
+                    app->settings.keySoundPack = packId;
+                    app->settings.saveToRegistry();
+                    previewKeySound(*app);
+                } else if (id == ID_GAMEPAD_COMBO) {
                     app->settings.gamepad.mode = sel;
                     app->gamepadDeferred = false;
                     app->settings.saveToRegistry();
@@ -3224,6 +3354,21 @@ LRESULT CALLBACK settingsWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPar
                     case ID_BTN_RESET_SKINS_DIR:
                         applySkinsDirectory(*app, L"");
                         break;
+                    case ID_CHK_KEY_SOUND:
+                        app->settings.keySoundEnabled = isChk(id);
+                        app->settings.saveToRegistry();
+                        applyKeySoundSettings(*app);
+                        previewKeySound(*app);
+                        break;
+                    case ID_CHK_KEY_SOUND_MUTE_FS:
+                        app->settings.keySoundMuteFullscreen = isChk(id);
+                        app->settings.saveToRegistry();
+                        app->nextHousekeepingTime = 0.0;   // re-check fullscreen now
+                        break;
+                    case ID_BTN_KEY_SOUND_DIR:
+                        SHCreateDirectoryExW(nullptr, keySoundsDir().c_str(), nullptr);
+                        ShellExecuteW(nullptr, L"open", keySoundsDir().c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+                        break;
                     case ID_BTN_KB_DIR:
                         KeyboardSkinLibrary::ensureDir();
                         ShellExecuteW(nullptr, L"open", KeyboardSkinLibrary::directory().c_str(), nullptr, nullptr, SW_SHOWNORMAL);
@@ -3232,6 +3377,9 @@ LRESULT CALLBACK settingsWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPar
             }
             return 0;
         }
+        case WM_ACTIVATE:
+            if (app && app->settingsWnd == hwnd && LOWORD(wParam) != WA_INACTIVE) settings_ui::refreshKeySoundPackCombo(*app);
+            break;
         case WM_CLOSE:
             DestroyWindow(hwnd);
             return 0;
@@ -3275,7 +3423,7 @@ void showSettingsWindow(AppState& app) {
     float dpiScale = GetDeviceCaps(screen, LOGPIXELSY) / 96.0f;
     ReleaseDC(nullptr, screen);
 
-    const int W = 520, H = 570;
+    const int W = 520, H = 646;   // +76 for the key sound rows on the Interaction tab
     const DWORD style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU;
     RECT frameRc = { 0, 0, 0, 0 };
     AdjustWindowRectEx(&frameRc, style, FALSE, 0);
@@ -3430,6 +3578,22 @@ void showSettingsWindow(AppState& app) {
         addTabCtrl(1,L"STATIC",tr(L"手柄模式",L"Gamepad Layout",L"Геймпад"),SS_LEFT,xL,y+3,96,20,0);
         const auto padCb = addTabCtrl(1,L"COMBOBOX",L"",CBS_DROPDOWNLIST|WS_TABSTOP,140,y,344,160,ID_GAMEPAD_COMBO);
         fillGamepadSettings(padCb,lang);
+        y += dy + 6;
+
+        // Key sounds
+        addTabCtrl(1, L"BUTTON", tr(L"键盘音效（打字时播放按键声）", L"Keyboard Sounds (Click as You Type)", L"Звук клавиш при наборе"),
+                   BS_AUTOCHECKBOX | WS_TABSTOP, xL, y, 228, 22, ID_CHK_KEY_SOUND);
+        addTabCtrl(1, L"BUTTON", tr(L"全屏应用时静音", L"Mute When an App Is Fullscreen", L"Без звука в полноэкранных приложениях"),
+                   BS_AUTOCHECKBOX | WS_TABSTOP, xR, y, 216, 22, ID_CHK_KEY_SOUND_MUTE_FS);
+        y += dy;
+        addTabCtrl(1, L"STATIC", tr(L"音效包", L"Sound Pack", L"Набор звуков"), SS_LEFT, xL, y + 3, 96, 20, 0);
+        addTabCtrl(1, L"COMBOBOX", L"", CBS_DROPDOWNLIST | WS_VSCROLL | WS_TABSTOP, 140, y, 252, 200, ID_KEY_SOUND_PACK_COMBO);
+        addTabCtrl(1, L"BUTTON", tr(L"打开文件夹…", L"Open Folder…", L"Открыть папку…"), BS_OWNERDRAW | WS_TABSTOP, 400, y, 84, 24, ID_BTN_KEY_SOUND_DIR);
+        y += dy + 6;
+        addTabCtrl(1, L"STATIC", tr(L"音效音量", L"Sound Volume", L"Громкость звука"), SS_LEFT, xL, y + 3, 96, 20, 0);
+        HWND volSb = addTabCtrl(1, L"SCROLLBAR", L"", SBS_HORZ | WS_TABSTOP, 140, y + 3, 290, 18, ID_KEY_SOUND_VOL_SCROLL);
+        SetScrollRange(volSb, SB_CTL, 0, 100, FALSE);
+        addTabCtrl(1, L"STATIC", L"60%", SS_RIGHT, 436, y + 3, 48, 20, ID_KEY_SOUND_VOL_VAL);
     }
 
     // --- Tab 2: System ---
@@ -4036,6 +4200,8 @@ void showContextMenu(AppState& app, POINT screenPt) {
 
     AppendMenuW(menu, MF_STRING | (app.settings.levelKeyboard ? MF_CHECKED : 0), CMD_TOGGLE_LEVEL_KEYBOARD,
         tr(L"\u952E\u76D8\u6C34\u5E73\u6446\u653E", L"Level Keyboard", L"Ровная клавиатура"));
+    AppendMenuW(menu, MF_STRING | (app.settings.keySoundEnabled ? MF_CHECKED : 0), CMD_TOGGLE_KEY_SOUND,
+        tr(L"键盘音效 \U0001F50A", L"Keyboard Sounds \U0001F50A", L"Звук клавиш \U0001F50A"));
 
     // Unified Settings window
     AppendMenuW(menu, MF_STRING, CMD_OPEN_SETTINGS, tr(L"\u2699\uFE0F \u8BBE\u7F6E\u2026", L"\u2699\uFE0F Settings...", L"\u2699\uFE0F Настройки..."));
@@ -4142,6 +4308,12 @@ void showContextMenu(AppState& app, POINT screenPt) {
             app.settings.levelKeyboard = !app.settings.levelKeyboard;
             KeyboardLayout::levelKeyboard() = app.settings.levelKeyboard;
             app.settings.saveToRegistry();
+            settings_ui::rebuildCombosAndSync(app);
+            break;
+        case CMD_TOGGLE_KEY_SOUND:
+            app.settings.keySoundEnabled = !app.settings.keySoundEnabled;
+            app.settings.saveToRegistry();
+            applyKeySoundSettings(app);
             settings_ui::rebuildCombosAndSync(app);
             break;
         case CMD_TOGGLE_PET:
@@ -4789,6 +4961,7 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             return 0;
 
         case WM_POWERBROADCAST:
+            if (app && hwnd == app->hwnd && wParam == PBT_APMSUSPEND) app->keySound.suspend();   // reopens on the next key
             if (app && hwnd == app->hwnd &&
                 (wParam == PBT_APMRESUMEAUTOMATIC || wParam == PBT_APMRESUMESUSPEND)) {
                 recoverAfterSystemEvent(*app);
@@ -5509,7 +5682,14 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int) {
         setAutoStartEnabled(true);
     }
 
+    {
+        std::string error;
+        if (!loadKeySoundPack(app, app.settings.keySoundPack, error)) app.keySound.useSynthPack();   // pack folder gone: built-in clicks
+        applyKeySoundSettings(app);
+    }
     app.input.onKeyDown = [&](PhysicalKey k, UINT scanCode) {
+        // Key sound first: Raw Input key-downs arrive here immediately (not at the next frame).
+        if (!app.keySoundMutedNow) app.keySound.trigger(kuro_sound::soundGroupForKey(k));
         std::string today = CatSettings::todayDateString();
         if (today != app.statsDay) {
             app.statsDay = today;
@@ -5726,6 +5906,7 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int) {
         housekeeping(app);
     }
 
+    app.keySound.setEnabled(false);   // closes the audio device
     app.audioThreadStop.store(true, std::memory_order_relaxed);
     app.audioThreadCv.notify_all();
     if (app.audioThread.joinable()) app.audioThread.join();
